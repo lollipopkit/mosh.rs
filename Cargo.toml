@@ -1,0 +1,22 @@
+[package]
+name = "mosh-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Clean-room Rust Mosh client library with SSP transport, UDP roaming, and local echo prediction."
+repository = "https://github.com/lollipopkit/mosh.rs"
+
+[dependencies]
+aes = { version = "0.9", features = ["zeroize"] }
+base64 = "0.22"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+ocb3 = "0.2"
+prost = "0.14"
+thiserror = "2"
+tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
+tracing = "0.1"
+zeroize = { version = "1.9", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
