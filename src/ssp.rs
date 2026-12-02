@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use prost::Message;
 
@@ -21,7 +21,13 @@ const DELAYED_ACK_MS: u64 = 100;
 const HEARTBEAT_INTERVAL_MS: u64 = 3000;
 const MAX_SENT_STATES: usize = 4096;
 /// Upper bound on total unacknowledged input bytes retained in `sent_states` + `pending_instructions`.
-const MAX_UNACKED_INPUT_BYTES: usize = 1024 * 1024;
+pub const MAX_UNACKED_INPUT_BYTES: usize = 1024 * 1024;
+/// Maximum number of applied remote states retained for diff baseline lookup.
+const MAX_REMOTE_STATES: usize = 64;
+/// Maximum retained byte stream length per stored remote state snapshot.
+const MAX_REMOTE_STATE_BYTES: usize = 4 * 1024 * 1024;
+/// Terminal reset + clear screen sequence used when reconstructing from a historical baseline.
+const BASELINE_RESET_SEQ: &[u8] = b"\x1b[!p\x1b[2J\x1b[H";
 
 /// Link health snapshot derived from SSP RTT and contact timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +62,14 @@ struct SentState {
     payload_bytes: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RemoteState {
+    rendered: Vec<u8>,
+    size: Option<(u16, u16)>,
+    echo_ack_num: u64,
+    truncated: bool,
+}
+
 /// Pure, I/O-free State Synchronization Protocol (SSP) client engine.
 pub struct SspEngine {
     codec: PacketCodec,
@@ -75,6 +89,8 @@ pub struct SspEngine {
     assumed_receiver_state: u64,
     /// Highest server state number applied by the client.
     remote_state_num: u64,
+    /// Applied remote states keyed by server state number for strict `old_num` diff application.
+    remote_states: BTreeMap<u64, RemoteState>,
     /// Highest server-confirmed echo state number.
     echo_ack_num: u64,
 
@@ -100,6 +116,8 @@ pub struct SspEngine {
 
 impl SspEngine {
     pub fn new(key: &SessionKey) -> Self {
+        let mut remote_states = BTreeMap::new();
+        remote_states.insert(0, RemoteState::default());
         Self {
             codec: PacketCodec::new_client(key),
             fragmenter: Fragmenter::default(),
@@ -111,6 +129,7 @@ impl SspEngine {
             pending_bytes: 0,
             assumed_receiver_state: 0,
             remote_state_num: 0,
+            remote_states,
             echo_ack_num: 0,
             shutting_down: false,
             remote_shutdown: false,
@@ -197,6 +216,10 @@ impl SspEngine {
 
     pub fn local_state_num(&self) -> u64 {
         self.local_state_num
+    }
+
+    pub fn unacked_bytes(&self) -> usize {
+        self.unacked_bytes
     }
 
     pub fn echo_ack_num(&self) -> u64 {
@@ -349,6 +372,10 @@ impl SspEngine {
         let old_num = inst.old_num.unwrap_or(0);
         let new_num = inst.new_num.unwrap_or(0);
 
+        if let Some(throwaway) = inst.throwaway_num {
+            self.prune_remote_states_below(throwaway);
+        }
+
         if new_num == SHUTDOWN_STATE_NUM {
             self.remote_state_num = SHUTDOWN_STATE_NUM;
             if !self.remote_shutdown {
@@ -360,49 +387,129 @@ impl SspEngine {
         }
 
         if new_num > self.remote_state_num {
-            if old_num == self.remote_state_num || old_num == 0 {
-                if let Some(diff) = inst.diff
-                    && !diff.is_empty()
-                {
-                    let host_msg = HostMessage::decode(diff.as_slice())?;
-                    for host_inst in host_msg.instruction {
-                        if let Some(hb) = host_inst.host_bytes
-                            && let Some(bytes) = hb.hoststring
-                            && !bytes.is_empty()
-                        {
-                            events.push(SspIncoming::HostBytes(bytes));
+            let Some(baseline) = self.remote_states.get(&old_num).cloned() else {
+                // Named baseline is unavailable: refuse to apply the diff and prompt
+                // the server to rebase against our current `remote_state_num`.
+                self.dirty = true;
+                return Ok(events);
+            };
+
+            let from_historical_baseline = old_num != self.remote_state_num;
+            if from_historical_baseline && baseline.truncated {
+                // Historical baseline exceeded snapshot retention; cannot reconstruct faithfully.
+                self.dirty = true;
+                return Ok(events);
+            }
+
+            let mut next_state = baseline;
+            let mut incremental_events = Vec::new();
+            let mut new_echo_ack = self.echo_ack_num;
+
+            if let Some(diff) = inst.diff
+                && !diff.is_empty()
+            {
+                let host_msg = HostMessage::decode(diff.as_slice())?;
+                for host_inst in host_msg.instruction {
+                    if let Some(hb) = host_inst.host_bytes
+                        && let Some(bytes) = hb.hoststring
+                        && !bytes.is_empty()
+                    {
+                        if !next_state.truncated {
+                            if next_state
+                                .rendered
+                                .len()
+                                .checked_add(bytes.len())
+                                .is_some_and(|total| total <= MAX_REMOTE_STATE_BYTES)
+                            {
+                                next_state.rendered.extend_from_slice(&bytes);
+                            } else {
+                                next_state.rendered.clear();
+                                next_state.truncated = true;
+                            }
                         }
-                        if let Some(resize) = host_inst.resize
-                            && let (Some(w), Some(h)) = (resize.width, resize.height)
-                            && w > 0
-                            && h > 0
-                        {
-                            events.push(SspIncoming::Resize {
-                                cols: w.min(i32::from(u16::MAX)) as u16,
-                                rows: h.min(i32::from(u16::MAX)) as u16,
-                            });
+                        if !from_historical_baseline {
+                            incremental_events.push(SspIncoming::HostBytes(bytes));
                         }
-                        if let Some(echo) = host_inst.echo_ack
-                            && let Some(num) = echo.echo_ack_num
-                            && num > self.echo_ack_num
-                        {
-                            self.echo_ack_num = num;
-                            events.push(SspIncoming::EchoAck(num));
+                    }
+                    if let Some(resize) = host_inst.resize
+                        && let (Some(w), Some(h)) = (resize.width, resize.height)
+                        && w > 0
+                        && h > 0
+                    {
+                        let cols = w.min(i32::from(u16::MAX)) as u16;
+                        let rows = h.min(i32::from(u16::MAX)) as u16;
+                        next_state.size = Some((cols, rows));
+                        if !from_historical_baseline {
+                            incremental_events.push(SspIncoming::Resize { cols, rows });
+                        }
+                    }
+                    if let Some(echo) = host_inst.echo_ack
+                        && let Some(num) = echo.echo_ack_num
+                    {
+                        next_state.echo_ack_num = next_state.echo_ack_num.max(num);
+                        if num > new_echo_ack {
+                            new_echo_ack = num;
+                            if !from_historical_baseline {
+                                incremental_events.push(SspIncoming::EchoAck(num));
+                            }
                         }
                     }
                 }
-                self.remote_state_num = new_num;
-                self.schedule_ack(now_ms);
-            } else {
-                // Gap detected: prompt server to re-base its diff against our `remote_state_num`.
-                self.dirty = true;
             }
+
+            if from_historical_baseline {
+                if next_state.truncated {
+                    self.dirty = true;
+                    return Ok(events);
+                }
+                if let Some((cols, rows)) = next_state.size {
+                    events.push(SspIncoming::Resize { cols, rows });
+                }
+                let mut reconstructed =
+                    Vec::with_capacity(BASELINE_RESET_SEQ.len() + next_state.rendered.len());
+                reconstructed.extend_from_slice(BASELINE_RESET_SEQ);
+                reconstructed.extend_from_slice(&next_state.rendered);
+                events.push(SspIncoming::HostBytes(reconstructed));
+                if next_state.echo_ack_num > self.echo_ack_num {
+                    new_echo_ack = next_state.echo_ack_num;
+                    events.push(SspIncoming::EchoAck(new_echo_ack));
+                }
+            } else {
+                events.extend(incremental_events);
+            }
+
+            self.echo_ack_num = new_echo_ack;
+            self.remote_state_num = new_num;
+            self.remote_states.insert(new_num, next_state);
+            self.enforce_remote_state_cap();
+            self.schedule_ack(now_ms);
         } else if new_num == self.remote_state_num && new_num > 0 && old_num < new_num {
             // Server retransmitted our already-applied state, meaning our previous ACK was lost.
             self.schedule_ack(now_ms);
         }
 
         Ok(events)
+    }
+
+    fn prune_remote_states_below(&mut self, throwaway_num: u64) {
+        let current = self.remote_state_num;
+        self.remote_states
+            .retain(|&state_num, _| state_num >= throwaway_num || state_num == current);
+    }
+
+    fn enforce_remote_state_cap(&mut self) {
+        let current = self.remote_state_num;
+        while self.remote_states.len() > MAX_REMOTE_STATES {
+            let oldest_evictable = self
+                .remote_states
+                .keys()
+                .copied()
+                .find(|&state_num| state_num != current);
+            let Some(key) = oldest_evictable else {
+                break;
+            };
+            self.remote_states.remove(&key);
+        }
     }
 
     /// Compacts oldest unacknowledged states by merging their instructions rather than dropping
@@ -693,5 +800,86 @@ mod tests {
         }
         let inst2 = decompress_instruction(&assembled2.unwrap()).unwrap();
         assert_eq!(inst2.old_num, Some(0));
+    }
+
+    fn seal_server_diff(
+        server_codec: &mut PacketCodec,
+        server_frag: &mut Fragmenter,
+        old_num: u64,
+        new_num: u64,
+        throwaway_num: u64,
+        host_bytes: &[u8],
+        ts_ms: u64,
+    ) -> Vec<u8> {
+        let host_msg = HostMessage {
+            instruction: vec![HostInstruction {
+                host_bytes: Some(HostBytes {
+                    hoststring: Some(host_bytes.to_vec()),
+                }),
+                resize: None,
+                echo_ack: None,
+            }],
+        };
+        let inst = TransportInstruction {
+            protocol_version: Some(PROTOCOL_VERSION),
+            old_num: Some(old_num),
+            new_num: Some(new_num),
+            ack_num: Some(0),
+            throwaway_num: Some(throwaway_num),
+            diff: Some(host_msg.encode_to_vec()),
+            chaff: None,
+        };
+        let frags = server_frag
+            .split(&compress_instruction(&inst).unwrap())
+            .unwrap();
+        assert_eq!(frags.len(), 1);
+        server_codec
+            .seal(
+                timestamp16(ts_ms),
+                NO_TIMESTAMP,
+                &frags[0].encode().unwrap(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn historical_baseline_reconstructs_and_missing_baseline_is_rejected() {
+        let key = SessionKey::from_bytes([0x42; 16]);
+        let mut engine = SspEngine::new(&key);
+        let mut server_codec = PacketCodec::new(&key, Direction::ToClient, Direction::ToServer);
+        let mut server_frag = Fragmenter::default();
+
+        // State 0 -> 1 ("A")
+        let p1 = seal_server_diff(&mut server_codec, &mut server_frag, 0, 1, 0, b"A", 10);
+        let ev1 = engine.handle_datagram(&p1, 10).unwrap();
+        assert_eq!(ev1, vec![SspIncoming::HostBytes(b"A".to_vec())]);
+
+        // State 1 -> 2 ("B")
+        let p2 = seal_server_diff(&mut server_codec, &mut server_frag, 1, 2, 0, b"B", 20);
+        let ev2 = engine.handle_datagram(&p2, 20).unwrap();
+        assert_eq!(ev2, vec![SspIncoming::HostBytes(b"B".to_vec())]);
+
+        // Diff based on historical state 1 -> 3 ("C"): must reconstruct from state 1 ("A" + "C")
+        // with terminal reset, excluding state 2's "B".
+        let p3 = seal_server_diff(&mut server_codec, &mut server_frag, 1, 3, 1, b"C", 30);
+        let ev3 = engine.handle_datagram(&p3, 30).unwrap();
+        let mut expected = BASELINE_RESET_SEQ.to_vec();
+        expected.extend_from_slice(b"AC");
+        assert_eq!(ev3, vec![SspIncoming::HostBytes(expected)]);
+
+        // State 0 was pruned by `throwaway_num = 1`; a subsequent diff naming `old_num = 0`
+        // must NOT be applied blindly.
+        let p_stale0 = seal_server_diff(&mut server_codec, &mut server_frag, 0, 4, 1, b"BAD", 40);
+        let ev4 = engine.handle_datagram(&p_stale0, 40).unwrap();
+        assert!(ev4.is_empty());
+        assert_eq!(engine.remote_state_num, 3);
+        assert_eq!(engine.next_deadline_ms(40), 40);
+
+        // An unknown future baseline (e.g. `old_num = 99`) must also be rejected.
+        let p_missing =
+            seal_server_diff(&mut server_codec, &mut server_frag, 99, 100, 1, b"NO", 50);
+        let ev5 = engine.handle_datagram(&p_missing, 50).unwrap();
+        assert!(ev5.is_empty());
+        assert_eq!(engine.remote_state_num, 3);
     }
 }

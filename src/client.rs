@@ -1,5 +1,6 @@
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use tracing::{debug, warn};
 use crate::crypto::SessionKey;
 use crate::error::{MoshError, Result};
 use crate::predict::{PredictionEngine, PredictionMode, PredictionOverlay, TerminalCursorState};
-use crate::ssp::{LinkStatus, SspEngine, SspIncoming};
+use crate::ssp::{LinkStatus, MAX_UNACKED_INPUT_BYTES, SspEngine, SspIncoming};
 
 const COMMAND_CHANNEL_CAPACITY: usize = 1024;
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -80,12 +81,63 @@ enum Command {
     Rebind,
 }
 
+/// Shared atomic byte budget mirroring `SspEngine`'s 1 MiB unacknowledged input cap so
+/// synchronous `MoshWriter::write` calls immediately observe backpressure instead of silently
+/// dropping input in the background task.
+#[derive(Default)]
+struct UnackedBudget {
+    used: AtomicUsize,
+}
+
+impl UnackedBudget {
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > MAX_UNACKED_INPUT_BYTES {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
 /// Handle to an active Mosh session with async I/O and UDP roaming support.
 pub struct MoshSession {
     cmd_tx: mpsc::Sender<Command>,
     close_notify: Arc<Notify>,
     event_rx: mpsc::Receiver<MoshEvent>,
     local_addr: Arc<RwLock<SocketAddr>>,
+    unacked_budget: Arc<UnackedBudget>,
 }
 
 impl MoshSession {
@@ -190,6 +242,7 @@ impl MoshSession {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let close_notify = Arc::new(Notify::new());
+        let unacked_budget = Arc::new(UnackedBudget::default());
 
         for ev in initial_events {
             let _ = event_tx.try_send(ev);
@@ -199,6 +252,7 @@ impl MoshSession {
         let server_addr = config.server_addr;
         let local_addr_task = local_addr.clone();
         let close_notify_task = close_notify.clone();
+        let unacked_budget_task = unacked_budget.clone();
         tokio::spawn(async move {
             run_loop(
                 socket,
@@ -209,6 +263,7 @@ impl MoshSession {
                 predictor,
                 cmd_rx,
                 close_notify_task,
+                unacked_budget_task,
                 event_tx,
             )
             .await;
@@ -219,6 +274,7 @@ impl MoshSession {
             close_notify,
             event_rx,
             local_addr,
+            unacked_budget,
         })
     }
 
@@ -228,8 +284,11 @@ impl MoshSession {
     }
 
     /// Sends raw user input bytes (UTF-8 characters, control keys, escape sequences).
+    ///
+    /// Returns [`MoshError::SendBufferFull`] if queueing `bytes` would exceed the 1 MiB
+    /// unacknowledged input limit or the command channel capacity.
     pub fn write(&self, bytes: impl Into<Vec<u8>>) -> Result<()> {
-        send_cmd(&self.cmd_tx, Command::Write(bytes.into()))
+        write_with_budget(&self.cmd_tx, &self.unacked_budget, bytes.into())
     }
 
     /// Sends a terminal viewport resize.
@@ -271,6 +330,7 @@ impl MoshSession {
                 cmd_tx: self.cmd_tx,
                 close_notify: self.close_notify,
                 local_addr: self.local_addr,
+                unacked_budget: self.unacked_budget,
             },
             self.event_rx,
         )
@@ -283,6 +343,7 @@ pub struct MoshWriter {
     cmd_tx: mpsc::Sender<Command>,
     close_notify: Arc<Notify>,
     local_addr: Arc<RwLock<SocketAddr>>,
+    unacked_budget: Arc<UnackedBudget>,
 }
 
 impl MoshWriter {
@@ -291,7 +352,7 @@ impl MoshWriter {
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) -> Result<()> {
-        send_cmd(&self.cmd_tx, Command::Write(bytes.into()))
+        write_with_budget(&self.cmd_tx, &self.unacked_budget, bytes.into())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
@@ -315,6 +376,28 @@ impl MoshWriter {
     }
 }
 
+fn write_with_budget(
+    tx: &mpsc::Sender<Command>,
+    budget: &UnackedBudget,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if tx.is_closed() {
+        return Err(MoshError::SessionClosed);
+    }
+    let len = bytes.len();
+    if !budget.try_reserve(len) {
+        return Err(MoshError::SendBufferFull);
+    }
+    if let Err(err) = send_cmd(tx, Command::Write(bytes)) {
+        budget.release(len);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn send_cmd(tx: &mpsc::Sender<Command>, cmd: Command) -> Result<()> {
     match tx.try_send(cmd) {
         Ok(()) => Ok(()),
@@ -333,6 +416,7 @@ async fn run_loop(
     mut predictor: PredictionEngine,
     mut cmd_rx: mpsc::Receiver<Command>,
     close_notify: Arc<Notify>,
+    unacked_budget: Arc<UnackedBudget>,
     event_tx: mpsc::Sender<MoshEvent>,
 ) {
     let mut recv_buf = vec![0u8; 65_536];
@@ -428,10 +512,18 @@ async fn run_loop(
                 let cmd_now = elapsed_ms(origin);
                 match cmd {
                     Command::Write(bytes) => {
+                        let len = bytes.len();
                         match engine.queue_keystroke(bytes.clone()) {
-                            Ok(Some(state_num)) => predictor.on_user_input(state_num, &bytes, cmd_now),
-                            Ok(None) => {}
-                            Err(err) => warn!("dropping input while send buffer full: {err}"),
+                            Ok(Some(state_num)) => {
+                                predictor.on_user_input(state_num, &bytes, cmd_now)
+                            }
+                            Ok(None) => {
+                                unacked_budget.release(len);
+                            }
+                            Err(err) => {
+                                unacked_budget.release(len);
+                                break CloseReason::Error(err.to_string());
+                            }
                         }
                     }
                     Command::Resize { cols, rows } => {
@@ -460,8 +552,11 @@ async fn run_loop(
                             continue;
                         }
                         let recv_now = elapsed_ms(origin);
+                        let unacked_before = engine.unacked_bytes();
                         match engine.handle_datagram(&recv_buf[..n], recv_now) {
                             Ok(items) => {
+                                let freed = unacked_before.saturating_sub(engine.unacked_bytes());
+                                unacked_budget.release(freed);
                                 let mut emitted = Vec::new();
                                 let mut remote_exit = false;
                                 let mut shutdown_acked = false;
@@ -655,5 +750,115 @@ mod tests {
             .err()
             .expect("expected timeout error");
         assert!(matches!(err, MoshError::HandshakeTimeout));
+    }
+
+    #[tokio::test]
+    async fn write_propagates_send_buffer_full_across_chunks_and_recovers_on_ack() {
+        use crate::crypto::{Direction, NO_TIMESTAMP, PacketCodec, timestamp16};
+        use crate::fragment::{Fragment, FragmentAssembler, Fragmenter};
+        use crate::proto::{
+            PROTOCOL_VERSION, TransportInstruction, compress_instruction, decompress_instruction,
+        };
+
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let key = SessionKey::from_bytes([0x77; 16]);
+        let server_key = key.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut server_codec =
+                PacketCodec::new(&server_key, Direction::ToClient, Direction::ToServer);
+            let mut frag = Fragmenter::default();
+            let mut asm = FragmentAssembler::new();
+            let mut buf = vec![0u8; 65_536];
+
+            // Answer initial client handshake with state 1 so `MoshSession::connect` succeeds,
+            // then stay silent while the client fills the 1 MiB unacked budget.
+            let (n, client_addr) = server_sock.recv_from(&mut buf).await.unwrap();
+            let pkt = server_codec.open(&buf[..n]).unwrap();
+            let _ = asm.push(Fragment::decode(&pkt.payload).unwrap());
+            let reply = TransportInstruction {
+                protocol_version: Some(PROTOCOL_VERSION),
+                old_num: Some(0),
+                new_num: Some(1),
+                ack_num: Some(1),
+                throwaway_num: Some(0),
+                diff: Some(Vec::new()),
+                chaff: None,
+            };
+            let reply_frags = frag.split(&compress_instruction(&reply).unwrap()).unwrap();
+            let wire = server_codec
+                .seal(
+                    timestamp16(10),
+                    NO_TIMESTAMP,
+                    &reply_frags[0].encode().unwrap(),
+                )
+                .unwrap();
+            server_sock.send_to(&wire, client_addr).await.unwrap();
+
+            // Wait until client sends keystroke state and ACK it so budget frees up.
+            let mut highest_seen = 1u64;
+            while let Ok(Ok((n, from))) =
+                tokio::time::timeout(Duration::from_millis(800), server_sock.recv_from(&mut buf))
+                    .await
+            {
+                let pkt = server_codec.open(&buf[..n]).unwrap();
+                if let Ok(Some(comp)) = asm.push(Fragment::decode(&pkt.payload).unwrap())
+                    && let Ok(inst) = decompress_instruction(&comp)
+                    && let Some(new_num) = inst.new_num
+                    && new_num > highest_seen
+                    && new_num != u64::MAX
+                {
+                    highest_seen = new_num;
+                    let ack = TransportInstruction {
+                        protocol_version: Some(PROTOCOL_VERSION),
+                        old_num: Some(1),
+                        new_num: Some(1),
+                        ack_num: Some(highest_seen),
+                        throwaway_num: Some(0),
+                        diff: Some(Vec::new()),
+                        chaff: None,
+                    };
+                    let ack_frags = frag.split(&compress_instruction(&ack).unwrap()).unwrap();
+                    let wire = server_codec
+                        .seal(
+                            timestamp16(50),
+                            NO_TIMESTAMP,
+                            &ack_frags[0].encode().unwrap(),
+                        )
+                        .unwrap();
+                    let _ = server_sock.send_to(&wire, from).await;
+                    break;
+                }
+            }
+        });
+
+        let cfg = MoshConfig::new(server_addr, key, 80, 24);
+        let session = MoshSession::connect(cfg).await.unwrap();
+        let (writer, _rx) = session.split();
+
+        // Fill the entire 1 MiB budget in chunks; the very next byte must fail synchronously.
+        let half = MAX_UNACKED_INPUT_BYTES / 2;
+        writer.write(vec![b'x'; half]).unwrap();
+        writer
+            .write(vec![b'y'; MAX_UNACKED_INPUT_BYTES - half])
+            .unwrap();
+        let err = writer.write(b"z".to_vec()).unwrap_err();
+        assert!(matches!(err, MoshError::SendBufferFull));
+
+        // Once the server acknowledges the queued state, writing succeeds again.
+        server_task.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if writer.write(b"ok".to_vec()).is_ok() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected unacked budget to recover after server ACK"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        writer.close();
     }
 }
