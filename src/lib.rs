@@ -7,6 +7,7 @@
 pub mod bootstrap;
 pub mod client;
 pub mod crypto;
+mod display;
 pub mod error;
 pub mod fragment;
 pub mod predict;

@@ -29,10 +29,15 @@ impl Drop for SpawnedServer {
 }
 
 fn spawn_local_mosh_server() -> Option<SpawnedServer> {
+    spawn_mosh_server_running(&["/bin/sh"])
+}
+
+fn spawn_mosh_server_running(command: &[&str]) -> Option<SpawnedServer> {
     let output = Command::new("mosh-server")
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
-        .args(["new", "-i", "127.0.0.1", "-p", "0", "--", "/bin/sh"])
+        .args(["new", "-i", "127.0.0.1", "-p", "0", "--"])
+        .args(command)
         .output()
         .ok()?;
 
@@ -281,4 +286,105 @@ async fn interop_recovers_from_initial_packet_loss() {
 
     t1.abort();
     t2.abort();
+}
+
+/// Feeds what `session` puts out to `screen` until nothing came for `quiet`.
+async fn draw(session: &mut MoshSession, screen: &mut vt100::Parser, quiet: Duration) -> Vec<u8> {
+    let mut all = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout(quiet, session.next_event()).await {
+        if let MoshEvent::Output(bytes) = event {
+            screen.process(&bytes);
+            all.extend_from_slice(&bytes);
+        }
+    }
+    all
+}
+
+fn terminal() -> vt100::Parser {
+    vt100::Parser::new(24.try_into().unwrap(), 80.try_into().unwrap(), 1000)
+}
+
+/// The server bases a small update on the last state it knows the client has,
+/// which after a key is not the one on screen: its acknowledgement is still due.
+#[tokio::test]
+async fn interop_a_key_repaints_nothing() {
+    let Some(server) = spawn_mosh_server_running(&["sh", "-c", "seq 1 60; cat"]) else {
+        return;
+    };
+    let cfg = MoshConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.port),
+        server.key.clone(),
+        80,
+        24,
+    );
+    let mut session = MoshSession::connect(cfg).await.unwrap();
+    let mut screen = terminal();
+    draw(&mut session, &mut screen, Duration::from_millis(500)).await;
+    let before = screen.screen().contents();
+
+    let mut repainted = Vec::new();
+    for (typed, key) in "hello".chars().enumerate() {
+        session.write(key.to_string()).unwrap();
+        let output = draw(&mut session, &mut screen, Duration::from_millis(400)).await;
+        if output.len() > 40 {
+            repainted.push((typed, output.len()));
+        }
+    }
+    assert_eq!(repainted, []);
+    assert_eq!(
+        screen.screen().contents().trim_end(),
+        format!("{before}\nhello")
+    );
+    session.close();
+}
+
+/// Output in small pieces, close enough together for the server to base some on
+/// a state that is no longer on screen, ends as the same screen.
+#[tokio::test]
+async fn interop_small_updates_end_as_the_program_wrote_them() {
+    const SCRIPT: &str = r#"
+        i=0
+        while [ $i -lt 60 ]; do
+            i=$((i + 1))
+            printf '\033[3%dmline %d\033[0m \033[1;44mwide 你好\033[0m\n' $((i % 8)) $i
+            sleep 0.0$((i % 7 + 1))
+            printf 'progress %d%%\r' $i
+            sleep 0.0$((i % 5 + 2))
+        done
+        printf '\033[5;10Hhere\033[K\033[20;1H\033[2Mdone'
+    "#;
+    let wait = format!("{SCRIPT}\nsleep 5");
+    let Some(server) = spawn_mosh_server_running(&["sh", "-c", &wait]) else {
+        return;
+    };
+    let cfg = MoshConfig::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.port),
+        server.key.clone(),
+        80,
+        24,
+    );
+    let mut session = MoshSession::connect(cfg).await.unwrap();
+    let mut screen = terminal();
+    draw(&mut session, &mut screen, Duration::from_millis(1000)).await;
+
+    let wrote = Command::new("sh")
+        .args(["-c", SCRIPT])
+        .output()
+        .unwrap()
+        .stdout;
+    let mut expected = terminal();
+    // As the line discipline of the server's terminal does.
+    expected.process(
+        String::from_utf8(wrote)
+            .unwrap()
+            .replace('\n', "\r\n")
+            .as_bytes(),
+    );
+    assert_eq!(
+        screen.screen().contents_formatted(),
+        expected.screen().contents_formatted(),
+        "{}",
+        screen.screen().contents(),
+    );
+    session.close();
 }

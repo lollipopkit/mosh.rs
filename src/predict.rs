@@ -75,6 +75,7 @@ const MAX_PENDING_PREDICTIONS: usize = 256;
 struct PendingEntry {
     state_num: u64,
     sent_ms: u64,
+    output_epoch: u64,
     row: u16,
     col: u16,
     ch: char,
@@ -222,8 +223,9 @@ pub struct PredictionEngine {
     confirmed_state: u64,
     /// Suppresses prediction after a confirmed printable keystroke produced no echo (e.g., password).
     no_echo_suppressed: bool,
-    /// Whether any visible character arrived from the server since the current prediction batch began.
-    saw_printable_host_output: bool,
+    /// Monotonic counter bumped whenever visible host text arrives, used to verify whether
+    /// any echo arrived after a given keystroke was queued.
+    host_output_epoch: u64,
     vt_scanner: VtScanner,
 }
 
@@ -242,7 +244,7 @@ impl PredictionEngine {
             predicted_cursor: None,
             confirmed_state: 0,
             no_echo_suppressed: false,
-            saw_printable_host_output: false,
+            host_output_epoch: 0,
             vt_scanner: VtScanner::default(),
         }
     }
@@ -324,12 +326,6 @@ impl PredictionEngine {
             return;
         }
 
-        // Starting a fresh prediction batch: clear prior prompt text (e.g. "Password: ") so
-        // no-echo detection catches the very first silent keystroke.
-        if self.pending.is_empty() {
-            self.saw_printable_host_output = false;
-        }
-
         for ch in text.chars() {
             if self.pending.len() >= MAX_PENDING_PREDICTIONS {
                 break;
@@ -343,6 +339,7 @@ impl PredictionEngine {
             self.pending.push_back(PendingEntry {
                 state_num,
                 sent_ms: now_ms,
+                output_epoch: self.host_output_epoch,
                 row,
                 col,
                 ch,
@@ -370,7 +367,7 @@ impl PredictionEngine {
             self.no_echo_suppressed = false;
         }
         if report.saw_visible_text {
-            self.saw_printable_host_output = true;
+            self.host_output_epoch = self.host_output_epoch.wrapping_add(1);
         }
     }
 
@@ -381,11 +378,11 @@ impl PredictionEngine {
         }
         self.confirmed_state = echo_ack_num;
 
-        let mut confirmed_printable = false;
+        let mut silent_printable = false;
         while let Some(front) = self.pending.front() {
             if front.state_num <= echo_ack_num {
-                if !front.is_backspace {
-                    confirmed_printable = true;
+                if !front.is_backspace && front.output_epoch == self.host_output_epoch {
+                    silent_printable = true;
                 }
                 self.pending.pop_front();
             } else {
@@ -395,11 +392,10 @@ impl PredictionEngine {
 
         // If the server confirmed printable keystrokes without emitting any visible text since
         // they were sent, assume echo is disabled (e.g., password entry) and suppress predictions.
-        if confirmed_printable && !self.saw_printable_host_output {
+        if silent_printable {
             self.no_echo_suppressed = true;
             self.reset_predictions();
         }
-        self.saw_printable_host_output = false;
 
         if self.pending.is_empty() {
             self.predicted_cursor = None;
@@ -486,6 +482,7 @@ impl PredictionEngine {
         self.pending.push_back(PendingEntry {
             state_num,
             sent_ms: now_ms,
+            output_epoch: self.host_output_epoch,
             row,
             col: target_col,
             ch: ' ',
@@ -623,5 +620,41 @@ mod tests {
         // Server acknowledges backspace -> cleared completely.
         engine.on_echo_ack(3);
         assert!(engine.overlay(140, None).is_empty());
+    }
+
+    #[test]
+    fn batched_echo_with_separate_echo_acks_does_not_suppress_predictions() {
+        let mut engine = PredictionEngine::new(PredictionMode::Always, 80, 24);
+        // Fast typing of two printable keys before echoes arrive.
+        engine.on_user_input(2, b"a", 100);
+        engine.on_user_input(3, b"b", 110);
+
+        // Server echoes both keys together in one screen update with EchoAck(2),
+        // then sends EchoAck(3) with 0 HostBytes because the screen already shows "ab".
+        engine.on_host_bytes(b"ab");
+        engine.on_echo_ack(2);
+        engine.on_echo_ack(3);
+
+        // Predictions must remain active for subsequent typing.
+        engine.on_user_input(4, b"c", 130);
+        let overlay = engine.overlay(130, None);
+        assert_eq!(overlay.cells.len(), 1);
+        assert_eq!(overlay.cells[0].ch, 'c');
+    }
+
+    #[test]
+    fn password_prompt_still_suppresses_with_multiple_queued_keys() {
+        let mut engine = PredictionEngine::new(PredictionMode::Always, 80, 24);
+        engine.on_host_bytes(b"Password: ");
+
+        engine.on_user_input(2, b"s", 100);
+        engine.on_user_input(3, b"e", 110);
+
+        // Silent EchoAck(2) for 's' must suppress remaining and future predictions.
+        engine.on_echo_ack(2);
+        assert!(engine.overlay(120, None).is_empty());
+
+        engine.on_user_input(4, b"c", 130);
+        assert!(engine.overlay(130, None).is_empty());
     }
 }

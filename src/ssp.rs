@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU16;
 
 use prost::Message;
 
 use crate::crypto::{NO_TIMESTAMP, Packet, PacketCodec, SessionKey, timestamp_diff, timestamp16};
+use crate::display::Display;
 use crate::error::{MoshError, Result};
 use crate::fragment::{Fragment, FragmentAssembler, Fragmenter};
 use crate::proto::{
@@ -24,10 +26,6 @@ const MAX_SENT_STATES: usize = 4096;
 pub const MAX_UNACKED_INPUT_BYTES: usize = 1024 * 1024;
 /// Maximum number of applied remote states retained for diff baseline lookup.
 const MAX_REMOTE_STATES: usize = 64;
-/// Maximum retained byte stream length per stored remote state snapshot.
-const MAX_REMOTE_STATE_BYTES: usize = 4 * 1024 * 1024;
-/// Terminal reset + clear screen sequence used when reconstructing from a historical baseline.
-const BASELINE_RESET_SEQ: &[u8] = b"\x1b[!p\x1b[2J\x1b[H";
 
 /// Link health snapshot derived from SSP RTT and contact timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,12 +60,10 @@ struct SentState {
     payload_bytes: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct RemoteState {
-    rendered: Vec<u8>,
-    size: Option<(u16, u16)>,
+    display: Display,
     echo_ack_num: u64,
-    truncated: bool,
 }
 
 /// Pure, I/O-free State Synchronization Protocol (SSP) client engine.
@@ -394,91 +390,58 @@ impl SspEngine {
                 return Ok(events);
             };
 
-            let from_historical_baseline = old_num != self.remote_state_num;
-            if from_historical_baseline && baseline.truncated {
-                // Historical baseline exceeded snapshot retention; cannot reconstruct faithfully.
-                self.dirty = true;
-                return Ok(events);
-            }
-
+            // The server may base a state on one it knows we have rather than on the
+            // one it sent last. Its output is then not for what the terminal shows.
+            let on_shown = old_num == self.remote_state_num;
             let mut next_state = baseline;
-            let mut incremental_events = Vec::new();
-            let mut new_echo_ack = self.echo_ack_num;
 
             if let Some(diff) = inst.diff
                 && !diff.is_empty()
             {
                 let host_msg = HostMessage::decode(diff.as_slice())?;
                 for host_inst in host_msg.instruction {
+                    if let Some(resize) = host_inst.resize
+                        && let (Some(cols), Some(rows)) =
+                            (dimension(resize.width), dimension(resize.height))
+                    {
+                        next_state.display.resize(cols, rows);
+                        if on_shown {
+                            let (cols, rows) = next_state.display.size();
+                            events.push(SspIncoming::Resize { cols, rows });
+                        }
+                    }
                     if let Some(hb) = host_inst.host_bytes
                         && let Some(bytes) = hb.hoststring
                         && !bytes.is_empty()
                     {
-                        if !next_state.truncated {
-                            if next_state
-                                .rendered
-                                .len()
-                                .checked_add(bytes.len())
-                                .is_some_and(|total| total <= MAX_REMOTE_STATE_BYTES)
-                            {
-                                next_state.rendered.extend_from_slice(&bytes);
-                            } else {
-                                next_state.rendered.clear();
-                                next_state.truncated = true;
-                            }
-                        }
-                        if !from_historical_baseline {
-                            incremental_events.push(SspIncoming::HostBytes(bytes));
-                        }
-                    }
-                    if let Some(resize) = host_inst.resize
-                        && let (Some(w), Some(h)) = (resize.width, resize.height)
-                        && w > 0
-                        && h > 0
-                    {
-                        let cols = w.min(i32::from(u16::MAX)) as u16;
-                        let rows = h.min(i32::from(u16::MAX)) as u16;
-                        next_state.size = Some((cols, rows));
-                        if !from_historical_baseline {
-                            incremental_events.push(SspIncoming::Resize { cols, rows });
+                        next_state.display.draw(&bytes);
+                        if on_shown {
+                            events.push(SspIncoming::HostBytes(bytes));
                         }
                     }
                     if let Some(echo) = host_inst.echo_ack
                         && let Some(num) = echo.echo_ack_num
                     {
                         next_state.echo_ack_num = next_state.echo_ack_num.max(num);
-                        if num > new_echo_ack {
-                            new_echo_ack = num;
-                            if !from_historical_baseline {
-                                incremental_events.push(SspIncoming::EchoAck(num));
-                            }
-                        }
                     }
                 }
             }
 
-            if from_historical_baseline {
-                if next_state.truncated {
-                    self.dirty = true;
-                    return Ok(events);
-                }
-                if let Some((cols, rows)) = next_state.size {
+            if !on_shown && let Some(shown) = self.remote_states.get(&self.remote_state_num) {
+                let (cols, rows) = next_state.display.size();
+                if (cols, rows) != shown.display.size() {
                     events.push(SspIncoming::Resize { cols, rows });
                 }
-                let mut reconstructed =
-                    Vec::with_capacity(BASELINE_RESET_SEQ.len() + next_state.rendered.len());
-                reconstructed.extend_from_slice(BASELINE_RESET_SEQ);
-                reconstructed.extend_from_slice(&next_state.rendered);
-                events.push(SspIncoming::HostBytes(reconstructed));
-                if next_state.echo_ack_num > self.echo_ack_num {
-                    new_echo_ack = next_state.echo_ack_num;
-                    events.push(SspIncoming::EchoAck(new_echo_ack));
+                let output = next_state.display.since(&shown.display);
+                if !output.is_empty() {
+                    events.push(SspIncoming::HostBytes(output));
                 }
-            } else {
-                events.extend(incremental_events);
+            }
+            if next_state.echo_ack_num > self.echo_ack_num {
+                self.echo_ack_num = next_state.echo_ack_num;
+                events.push(SspIncoming::EchoAck(self.echo_ack_num));
             }
 
-            self.echo_ack_num = new_echo_ack;
             self.remote_state_num = new_num;
             self.remote_states.insert(new_num, next_state);
             self.enforce_remote_state_cap();
@@ -632,6 +595,11 @@ impl SspEngine {
         }
         timestamp16(u64::from(remote_ts) + dwell)
     }
+}
+
+fn dimension(value: Option<i32>) -> Option<NonZeroU16> {
+    let value = value.filter(|&v| v > 0)?;
+    NonZeroU16::new(u16::try_from(value).unwrap_or(u16::MAX))
 }
 
 #[cfg(test)]
@@ -843,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_baseline_reconstructs_and_missing_baseline_is_rejected() {
+    fn historical_baseline_redraws_what_differs_and_missing_baseline_is_rejected() {
         let key = SessionKey::from_bytes([0x42; 16]);
         let mut engine = SspEngine::new(&key);
         let mut server_codec = PacketCodec::new(&key, Direction::ToClient, Direction::ToServer);
@@ -859,20 +827,28 @@ mod tests {
         let ev2 = engine.handle_datagram(&p2, 20).unwrap();
         assert_eq!(ev2, vec![SspIncoming::HostBytes(b"B".to_vec())]);
 
-        // Diff based on historical state 1 -> 3 ("C"): must reconstruct from state 1 ("A" + "C")
-        // with terminal reset, excluding state 2's "B".
+        // Diff based on historical state 1 -> 3 ("C"): what is on screen ("AB") becomes "AC".
         let p3 = seal_server_diff(&mut server_codec, &mut server_frag, 1, 3, 1, b"C", 30);
         let ev3 = engine.handle_datagram(&p3, 30).unwrap();
-        let mut expected = BASELINE_RESET_SEQ.to_vec();
-        expected.extend_from_slice(b"AC");
-        assert_eq!(ev3, vec![SspIncoming::HostBytes(expected)]);
+        let [SspIncoming::HostBytes(output)] = ev3.as_slice() else {
+            panic!("{ev3:?}");
+        };
+        assert!(!output.windows(2).any(|w| w == b"2J"), "{output:?}");
+        let mut terminal = vt100::Parser::default();
+        terminal.process(b"AB");
+        terminal.process(output);
+        assert_eq!(terminal.screen().contents().trim_end(), "AC");
+
+        // One that adds nothing to what is on screen draws nothing.
+        let p4 = seal_server_diff(&mut server_codec, &mut server_frag, 1, 4, 1, b"C", 35);
+        assert_eq!(engine.handle_datagram(&p4, 35).unwrap(), vec![]);
 
         // State 0 was pruned by `throwaway_num = 1`; a subsequent diff naming `old_num = 0`
         // must NOT be applied blindly.
-        let p_stale0 = seal_server_diff(&mut server_codec, &mut server_frag, 0, 4, 1, b"BAD", 40);
+        let p_stale0 = seal_server_diff(&mut server_codec, &mut server_frag, 0, 5, 1, b"BAD", 40);
         let ev4 = engine.handle_datagram(&p_stale0, 40).unwrap();
         assert!(ev4.is_empty());
-        assert_eq!(engine.remote_state_num, 3);
+        assert_eq!(engine.remote_state_num, 4);
         assert_eq!(engine.next_deadline_ms(40), 40);
 
         // An unknown future baseline (e.g. `old_num = 99`) must also be rejected.
@@ -880,6 +856,224 @@ mod tests {
             seal_server_diff(&mut server_codec, &mut server_frag, 99, 100, 1, b"NO", 50);
         let ev5 = engine.handle_datagram(&p_missing, 50).unwrap();
         assert!(ev5.is_empty());
-        assert_eq!(engine.remote_state_num, 3);
+        assert_eq!(engine.remote_state_num, 4);
+    }
+
+    #[test]
+    fn resize_is_clamped_consistently_and_applied_before_host_bytes_in_same_instruction() {
+        use crate::proto::ResizeMessage;
+
+        let key = SessionKey::from_bytes([0x55; 16]);
+        let mut engine = SspEngine::new(&key);
+        let mut server_codec = PacketCodec::new(&key, Direction::ToClient, Direction::ToServer);
+        let mut server_frag = Fragmenter::default();
+
+        let seal_host_msg = |codec: &mut PacketCodec,
+                             frag: &mut Fragmenter,
+                             old_num: u64,
+                             new_num: u64,
+                             msg: HostMessage,
+                             ts_ms: u64| {
+            let inst = TransportInstruction {
+                protocol_version: Some(PROTOCOL_VERSION),
+                old_num: Some(old_num),
+                new_num: Some(new_num),
+                ack_num: Some(0),
+                throwaway_num: Some(0),
+                diff: Some(msg.encode_to_vec()),
+                chaff: None,
+            };
+            let frags = frag.split(&compress_instruction(&inst).unwrap()).unwrap();
+            assert_eq!(frags.len(), 1);
+            codec
+                .seal(
+                    timestamp16(ts_ms),
+                    NO_TIMESTAMP,
+                    &frags[0].encode().unwrap(),
+                )
+                .unwrap()
+        };
+
+        // Combined resize + host_bytes in one HostInstruction on `on_shown == true`:
+        // resize must be applied before host_bytes and emitted with clamped dimensions.
+        let combined = HostMessage {
+            instruction: vec![HostInstruction {
+                host_bytes: Some(HostBytes {
+                    hoststring: Some(b"\x1b[30;100HZ".to_vec()),
+                }),
+                resize: Some(ResizeMessage {
+                    width: Some(100),
+                    height: Some(30),
+                }),
+                echo_ack: None,
+            }],
+        };
+        let p1 = seal_host_msg(&mut server_codec, &mut server_frag, 0, 1, combined, 10);
+        let ev1 = engine.handle_datagram(&p1, 10).unwrap();
+        assert_eq!(
+            ev1,
+            vec![
+                SspIncoming::Resize {
+                    cols: 100,
+                    rows: 30,
+                },
+                SspIncoming::HostBytes(b"\x1b[30;100HZ".to_vec()),
+            ]
+        );
+        // Verify `Z` actually landed at (row=29, col=99) inside the resized display (not clipped to 80x24).
+        let state1_display = &engine.remote_states[&1].display;
+        assert_eq!(state1_display.size(), (100, 30));
+        let mut blank_100x30 = Display::default();
+        blank_100x30.resize(100.try_into().unwrap(), 30.try_into().unwrap());
+        let mut replay = vt100::Parser::new(30.try_into().unwrap(), 100.try_into().unwrap(), 0);
+        replay.process(&state1_display.since(&blank_100x30));
+        assert_eq!(replay.screen().cell(29, 99).unwrap().contents(), "Z");
+
+        // Oversized resize on `!on_shown` (based on state 0 while state 1 is 100x30)
+        // must emit the clamped `display.size()` rather than the raw wire dimensions.
+        let huge_historical = HostMessage {
+            instruction: vec![HostInstruction {
+                host_bytes: None,
+                resize: Some(ResizeMessage {
+                    width: Some(5000),
+                    height: Some(5000),
+                }),
+                echo_ack: None,
+            }],
+        };
+        let p2 = seal_host_msg(
+            &mut server_codec,
+            &mut server_frag,
+            0,
+            2,
+            huge_historical,
+            20,
+        );
+        let ev2 = engine.handle_datagram(&p2, 20).unwrap();
+        let (clamped_cols, clamped_rows) = engine.remote_states[&2].display.size();
+        assert!(u32::from(clamped_cols) * u32::from(clamped_rows) <= 100_000);
+        assert_eq!(
+            ev2.first(),
+            Some(&SspIncoming::Resize {
+                cols: clamped_cols,
+                rows: clamped_rows,
+            })
+        );
+
+        // Oversized resize on `on_shown == true` must emit the exact same clamped size.
+        let huge_direct = HostMessage {
+            instruction: vec![HostInstruction {
+                host_bytes: None,
+                resize: Some(ResizeMessage {
+                    width: Some(5000),
+                    height: Some(5000),
+                }),
+                echo_ack: None,
+            }],
+        };
+        let p3 = seal_host_msg(&mut server_codec, &mut server_frag, 2, 3, huge_direct, 30);
+        let ev3 = engine.handle_datagram(&p3, 30).unwrap();
+        assert_eq!(
+            engine.remote_states[&3].display.size(),
+            (clamped_cols, clamped_rows)
+        );
+        assert_eq!(
+            ev3,
+            vec![SspIncoming::Resize {
+                cols: clamped_cols,
+                rows: clamped_rows,
+            }]
+        );
+    }
+
+    #[test]
+    fn historical_echo_ack_only_update_does_not_falsely_suppress_predictions() {
+        use crate::predict::{PredictionEngine, PredictionMode};
+
+        let key = SessionKey::from_bytes([0x66; 16]);
+        let mut ssp = SspEngine::new(&key);
+        let mut pred = PredictionEngine::new(PredictionMode::Always, 80, 24);
+        let mut server_codec = PacketCodec::new(&key, Direction::ToClient, Direction::ToServer);
+        let mut server_frag = Fragmenter::default();
+
+        let s1 = ssp.queue_keystroke(b"a".to_vec()).unwrap().unwrap();
+        pred.on_user_input(s1, b"a", 10);
+        let _ = ssp.poll_transmit(10).unwrap();
+
+        let s2 = ssp.queue_keystroke(b"b".to_vec()).unwrap().unwrap();
+        pred.on_user_input(s2, b"b", 20);
+        let _ = ssp.poll_transmit(20).unwrap();
+
+        let seal = |codec: &mut PacketCodec,
+                    frag: &mut Fragmenter,
+                    old_num: u64,
+                    new_num: u64,
+                    bytes: &[u8],
+                    echo_ack: u64,
+                    ts_ms: u64| {
+            let host_msg = HostMessage {
+                instruction: vec![
+                    HostInstruction {
+                        host_bytes: Some(HostBytes {
+                            hoststring: Some(bytes.to_vec()),
+                        }),
+                        resize: None,
+                        echo_ack: None,
+                    },
+                    HostInstruction {
+                        host_bytes: None,
+                        resize: None,
+                        echo_ack: Some(EchoAck {
+                            echo_ack_num: Some(echo_ack),
+                        }),
+                    },
+                ],
+            };
+            let inst = TransportInstruction {
+                protocol_version: Some(PROTOCOL_VERSION),
+                old_num: Some(old_num),
+                new_num: Some(new_num),
+                ack_num: Some(s2),
+                throwaway_num: Some(0),
+                diff: Some(host_msg.encode_to_vec()),
+                chaff: None,
+            };
+            let frags = frag.split(&compress_instruction(&inst).unwrap()).unwrap();
+            codec
+                .seal(
+                    timestamp16(ts_ms),
+                    NO_TIMESTAMP,
+                    &frags[0].encode().unwrap(),
+                )
+                .unwrap()
+        };
+
+        // Server state 0 -> 1 echoes "ab" and confirms s1.
+        let p1 = seal(&mut server_codec, &mut server_frag, 0, 1, b"ab", s1, 30);
+        for ev in ssp.handle_datagram(&p1, 30).unwrap() {
+            match ev {
+                SspIncoming::HostBytes(b) => pred.on_host_bytes(&b),
+                SspIncoming::EchoAck(n) => pred.on_echo_ack(n),
+                _ => {}
+            }
+        }
+
+        // Server state 0 -> 2 (historical baseline 0) still shows "ab" and now confirms s2:
+        // `since()` produces 0 bytes so only EchoAck(s2) is emitted.
+        let p2 = seal(&mut server_codec, &mut server_frag, 0, 2, b"ab", s2, 40);
+        let ev2 = ssp.handle_datagram(&p2, 40).unwrap();
+        assert_eq!(ev2, vec![SspIncoming::EchoAck(s2)]);
+        for ev in ev2 {
+            if let SspIncoming::EchoAck(n) = ev {
+                pred.on_echo_ack(n);
+            }
+        }
+
+        // Subsequent printable input must still be predicted (not falsely suppressed).
+        let s3 = ssp.queue_keystroke(b"c".to_vec()).unwrap().unwrap();
+        pred.on_user_input(s3, b"c", 50);
+        let overlay = pred.overlay(50, None);
+        assert_eq!(overlay.cells.len(), 1);
+        assert_eq!(overlay.cells[0].ch, 'c');
     }
 }

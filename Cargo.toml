@@ -2,7 +2,7 @@
 name = "mosh-rs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "Clean-room Rust Mosh client library with SSP transport, UDP roaming, and local echo prediction."
 repository = "https://github.com/lollipopkit/mosh.rs"
@@ -16,6 +16,7 @@ prost = "0.14"
 thiserror = "2"
 tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
 tracing = "0.1"
+vt100 = "0.18"
 zeroize = { version = "1.9", features = ["derive"] }
 
 [dev-dependencies]
